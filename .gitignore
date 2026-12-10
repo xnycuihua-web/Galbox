@@ -1,0 +1,12 @@
+local.properties
+.gradle/
+**/build/
+.idea/
+*.apk
+*.idsig
+*.jks
+*.keystore
+*.xp3
+.cxx/
+app/libs/
+app/src/main/jniLibs/arm64-v8a/libkrkr2yuri.so

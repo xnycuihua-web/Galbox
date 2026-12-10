@@ -1,0 +1,34 @@
+plugins { id "com.android.application" }
+
+def engine = rootProject.file("engine/android")
+def cocos = new File(engine, "libcocos2dx-3.11.1/java")
+android {
+    namespace "cn.galbox"
+    compileSdk { version = release(37) }
+    defaultConfig {
+        applicationId "cn.galbox"
+        minSdk 29
+        targetSdk 29
+        versionCode 7
+        versionName "0.3.0"
+    }
+    buildFeatures {
+        buildConfig = true
+    }
+    sourceSets.main {
+        java.srcDir new File(engine, "app/java")
+        java.srcDir new File(cocos, "src")
+        assets.srcDir new File(engine, "assets")
+        res.srcDir new File(engine, "app/res")
+        jniLibs.srcDirs = [new File(engine, "app/jniLibs")]
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+dependencies {
+    implementation fileTree(dir: new File(cocos, "libs"), include: ["*.jar"])
+    implementation "androidx.appcompat:appcompat:1.7.0"
+    implementation "org.apache.httpcomponents:httpcore:4.4.16"
+}
