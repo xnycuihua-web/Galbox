@@ -1,183 +1,807 @@
 package cn.galbox;
 
 import android.app.*;
-import android.os.Bundle;
 import android.content.*;
-import android.database.Cursor;
-import android.net.Uri;
-import android.provider.DocumentsContract;
-import android.provider.DocumentsContract.Document;
+import android.content.pm.PackageManager;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
+import android.os.*;
+import android.provider.DocumentsContract;
+import android.provider.Settings;
+import android.text.*;
 import android.view.*;
 import android.widget.*;
-import org.json.*;
+
+import org.json.JSONException;
+
+import java.text.Collator;
+import java.text.DateFormat;
 import java.util.*;
+import java.util.concurrent.*;
 
 public class LibraryActivity extends Activity {
-    private static final int INK=0xff392f40, MUTED=0xff766778, ROSE=0xff984968, PAPER=0xfffaf5f7, WHITE=-1;
-    private LinearLayout page;
-    private JSONArray games;
-    private boolean detail, scanning;
+    private static final int INK = 0xff392f40,
+            MUTED = 0xff705f70,
+            ROSE = 0xff923f60,
+            PAPER = 0xfffaf5f7,
+            LIGHT = 0xfff3e4eb,
+            WHITE = 0xffffffff;
+    private static final int PICK_FOLDER = 7, ACCESS = 8, PICK_IMAGE = 9;
+    private static final String[] SORTS = {"最近启动", "名称排序", "最近添加"};
+    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final List<Game> visible = new ArrayList<>();
+    private LibraryStore store;
+    private CoverLoader covers;
+    private Game selected;
+    private String query = "", pendingId, repairId;
+    private int filter, sort;
+    private ListView list;
+    private TextView empty, count;
+    private Button sortButton;
+    private final List<Button> tabs = new ArrayList<>();
+    private FolderScanner job;
+    private AlertDialog progress;
+    private boolean checking;
 
+    @Override
     public void onCreate(Bundle state) {
         super.onCreate(state);
         getWindow().setStatusBarColor(PAPER);
         getWindow().setNavigationBarColor(PAPER);
         getWindow().getDecorView().setSystemUiVisibility(8192 | 16);
-        try { games=new JSONArray(getPreferences(0).getString("games","[]")); }
-        catch(JSONException e){ games=new JSONArray(); }
+        covers = new CoverLoader(getContentResolver());
+        try {
+            store = new LibraryStore(getPreferences(0));
+        } catch (JSONException e) {
+            new AlertDialog.Builder(this)
+                    .setTitle("游戏库暂时无法读取")
+                    .setMessage("记录已保留，请重新打开应用。请勿清除应用数据。")
+                    .setCancelable(false)
+                    .setPositiveButton("关闭", (d, w) -> finish())
+                    .show();
+            return;
+        }
+        sort = getPreferences(0).getInt("sort", 0);
+        if (state != null) {
+            pendingId = state.getString("pending");
+            repairId = state.getString("repair");
+            query = state.getString("query", "");
+            filter = state.getInt("filter");
+            selected = store.find(state.getString("selected"));
+        }
+        if (selected == null) home();
+        else details(selected);
+        if (store.recovered) notice("已恢复上一次有效的游戏库，请核对最近的更改。");
+        if (state != null && state.containsKey("scan")) scan(Uri.parse(state.getString("scan")));
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putString("pending", pendingId);
+        state.putString("repair", repairId);
+        state.putString("query", query);
+        state.putInt("filter", filter);
+        if (selected != null) state.putString("selected", selected.id);
+        if (job != null) state.putString("scan", job.tree.toString());
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (job != null) job.cancellation.cancel();
+        if (progress != null) progress.dismiss();
+        worker.shutdownNow();
+        covers.close();
+        super.onDestroy();
+    }
+
+    private int dp(int n) {
+        return Math.round(getResources().getDisplayMetrics().density * n);
+    }
+
+    private void notice(String text) {
+        Toast.makeText(this, text, Toast.LENGTH_LONG).show();
+    }
+
+    private boolean alive() {
+        return !isDestroyed() && !isFinishing();
+    }
+
+    private LinearLayout box(boolean horizontal) {
+        LinearLayout layout = new LinearLayout(this);
+        layout.setOrientation(horizontal ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        if (horizontal) layout.setGravity(Gravity.CENTER_VERTICAL);
+        return layout;
+    }
+
+    private void pad(View view, int x, int y) {
+        view.setPadding(dp(x), dp(y), dp(x), dp(y));
+    }
+
+    private LinearLayout.LayoutParams flex() {
+        return new LinearLayout.LayoutParams(0, -2, 1);
+    }
+
+    private void surface(View view, int color, int radius) {
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(color);
+        bg.setCornerRadius(dp(radius));
+        view.setBackground(bg);
+    }
+
+    private TextView label(LinearLayout parent, String value, int size, int color, boolean bold) {
+        TextView text = new TextView(this);
+        text.setText(value);
+        text.setTextSize(size);
+        text.setTextColor(color);
+        if (bold) text.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        parent.addView(text);
+        return text;
+    }
+
+    private Button button(LinearLayout parent, String title, boolean primary, Runnable task) {
+        Button b = new Button(this);
+        b.setText(title);
+        b.setAllCaps(false);
+        b.setTextSize(15);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinimumHeight(dp(48));
+        pad(b, 10, 8);
+        b.setTextColor(primary ? WHITE : ROSE);
+        surface(b, primary ? ROSE : LIGHT, 14);
+        b.setOnClickListener(v -> task.run());
+        parent.addView(b);
+        return b;
+    }
+
+    private void space(LinearLayout row, int n) {
+        row.addView(new Space(this), dp(n), dp(n));
+    }
+
+    private boolean compact() {
+        android.content.res.Configuration config = getResources().getConfiguration();
+        return config.screenWidthDp < 360 || config.fontScale > 1.25f;
+    }
+
+    private void home() {
+        selected = null;
+        LinearLayout page = box(false);
+        page.setBackgroundColor(PAPER);
+        pad(page, 16, 10);
+        LinearLayout header = box(true);
+        page.addView(header);
+        boolean landscape = getResources().getConfiguration().screenHeightDp < 410;
+        ImageView art = new ImageView(this);
+        art.setImageResource(R.drawable.hoshino);
+        header.addView(art, dp(46), dp(60));
+        space(header, 6);
+        LinearLayout brand = box(false);
+        header.addView(brand, flex());
+        label(brand, "GalBox", 23, INK, true);
+        count = label(brand, "", 13, MUTED, false);
+        Button add = button(header, "＋ 添加游戏", true, () -> pickFolder(null));
+        if (landscape) {
+            header.removeView(add);
+            header.setVisibility(View.GONE);
+        }
+        space(page, 8);
+        LinearLayout tools = box(true);
+        page.addView(tools);
+        if (landscape) {
+            tools.addView(add);
+            space(tools, 8);
+        }
+        EditText search = new EditText(this);
+        search.setSingleLine();
+        search.setTextSize(16);
+        search.setTextColor(INK);
+        search.setHintTextColor(MUTED);
+        search.setHint(compact() ? "搜索游戏" : "搜索游戏或文件夹");
+        search.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+        search.setText(query);
+        search.setMinHeight(dp(48));
+        pad(search, 12, 6);
+        surface(search, WHITE, 12);
+        tools.addView(search, flex());
+        space(tools, 8);
+        sortButton =
+                button(
+                        tools,
+                        SORTS[sort] + " ▾",
+                        false,
+                        () ->
+                                new AlertDialog.Builder(this)
+                                        .setTitle("排序方式")
+                                        .setSingleChoiceItems(
+                                                SORTS,
+                                                sort,
+                                                (d, i) -> {
+                                                    sort = i;
+                                                    getPreferences(0)
+                                                            .edit()
+                                                            .putInt("sort", sort)
+                                                            .apply();
+                                                    sortButton.setText(SORTS[sort] + " ▾");
+                                                    d.dismiss();
+                                                    refresh();
+                                                })
+                                        .show());
+        space(page, 8);
+        LinearLayout filters = box(true);
+        page.addView(filters);
+        tabs.clear();
+        for (String name : new String[] {"全部", "收藏", "已移除"}) {
+            int index = tabs.size();
+            if (index > 0) space(filters, 6);
+            Button tab =
+                    button(
+                            filters,
+                            name,
+                            false,
+                            () -> {
+                                filter = index;
+                                refresh();
+                            });
+            tab.setLayoutParams(flex());
+            tabs.add(tab);
+        }
+        space(page, 10);
+        empty = label(page, "", 16, MUTED, false);
+        empty.setGravity(Gravity.CENTER);
+        pad(empty, 12, 18);
+        empty.setLineSpacing(dp(5), 1);
+        list = new ListView(this);
+        list.setDivider(null);
+        list.setDividerHeight(dp(10));
+        list.setAdapter(new Cards());
+        page.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+        search.addTextChangedListener(
+                new TextWatcher() {
+                    public void beforeTextChanged(
+                            CharSequence s, int start, int count, int after) {}
+
+                    public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+                    public void afterTextChanged(Editable text) {
+                        query = text.toString();
+                        refresh();
+                    }
+                });
+        setContentView(page);
+        page.setFocusableInTouchMode(true);
+        page.requestFocus();
+        refresh();
+    }
+
+    private void refresh() {
+        if (selected != null) return;
+        visible.clear();
+        String key = query.trim().toLowerCase(Locale.ROOT);
+        int active = 0;
+        for (Game game : store.games) {
+            if (!game.removed) active++;
+            if (game.removed != (filter == 2) || (filter == 1 && !game.favorite)) continue;
+            if ((game.title + " " + game.displayPath()).toLowerCase(Locale.ROOT).contains(key))
+                visible.add(game);
+        }
+        Collections.reverse(visible);
+        if (sort == 0) visible.sort(Comparator.comparingLong((Game g) -> g.lastPlayed).reversed());
+        if (sort == 1)
+            visible.sort(Comparator.comparing(g -> g.title, Collator.getInstance(Locale.CHINA)));
+        for (int i = 0; i < tabs.size(); i++) {
+            Button tab = tabs.get(i);
+            tab.setSelected(i == filter);
+            surface(tab, i == filter ? ROSE : LIGHT, 14);
+            tab.setTextColor(i == filter ? WHITE : ROSE);
+        }
+        count.setText(compact() ? active + " 部游戏" : "游戏库 · " + active + " 部");
+        empty.setVisibility(visible.isEmpty() ? View.VISIBLE : View.GONE);
+        if (!key.isEmpty()) empty.setText("没找到匹配的作品，试试其他名称或清空搜索。");
+        else if (filter == 1) empty.setText("还没有收藏。点游戏旁的「收藏」，就能在这里找到它。");
+        else if (filter == 2) empty.setText("这里可以恢复移除的游戏记录。");
+        else empty.setText("第一次添加游戏？\n点「＋ 添加游戏」，选择一部已解压的游戏，或选择装有多部游戏的文件夹。");
+        ((Cards) list.getAdapter()).notifyDataSetChanged();
+        list.setSelection(0);
+    }
+
+    private String lastTime(Game g) {
+        if (g.lastPlayed == 0) return "尚未启动";
+        return "上次启动  "
+                + DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+                        .format(new Date(g.lastPlayed));
+    }
+
+    private final class Cards extends BaseAdapter {
+        public int getCount() {
+            return visible.size();
+        }
+
+        public Game getItem(int pos) {
+            return visible.get(pos);
+        }
+
+        public long getItemId(int pos) {
+            return pos;
+        }
+
+        public View getView(int pos, View reused, ViewGroup parent) {
+            Card card = reused == null ? new Card() : (Card) reused.getTag();
+            card.bind(getItem(pos));
+            return card.row;
+        }
+    }
+
+    private final class Card {
+        final LinearLayout row = box(false),
+                top = box(true),
+                info = box(false),
+                actions = box(true);
+        final ImageView art = new ImageView(LibraryActivity.this);
+        final TextView title = label(info, "", 19, INK, true),
+                meta = label(info, "", 13, MUTED, false);
+        final TextView initial = new TextView(LibraryActivity.this);
+        final Button manage, favorite, start;
+        Game item;
+
+        Card() {
+            row.setTag(this);
+            surface(row, WHITE, 18);
+            pad(row, 14, 14);
+            row.addView(top);
+            LinearLayout.LayoutParams imageSize = new LinearLayout.LayoutParams(dp(64), dp(80));
+            imageSize.setMarginEnd(dp(14));
+            initial.setTextSize(26);
+            initial.setTextColor(INK);
+            initial.setGravity(Gravity.CENTER);
+            initial.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            top.addView(initial, imageSize);
+            art.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            top.addView(art, imageSize);
+            top.addView(info, flex());
+            title.setMaxLines(2);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            top.setOnClickListener(v -> details(item));
+            space(row, 12);
+            row.addView(actions);
+            manage = button(actions, "管理", false, () -> details(item));
+            manage.setLayoutParams(flex());
+            space(actions, 6);
+            favorite =
+                    button(
+                            actions,
+                            "收藏",
+                            false,
+                            () -> {
+                                int position = list.getFirstVisiblePosition();
+                                int offset = list.getChildAt(0).getTop();
+                                item.favorite = !item.favorite;
+                                store.save();
+                                refresh();
+                                list.setSelectionFromTop(position, offset);
+                            });
+            favorite.setLayoutParams(flex());
+            space(actions, 6);
+            start =
+                    button(
+                            actions,
+                            "开始游戏",
+                            true,
+                            () -> {
+                                if (item.removed) restore(item);
+                                else if (item.entry.isEmpty()) pickFolder(item);
+                                else launch(item);
+                            });
+            start.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1.5f));
+        }
+
+        void bind(Game g) {
+            item = g;
+            title.setText(g.title);
+            top.setContentDescription("管理《" + g.title + "》，" + g.engine + "，" + lastTime(g));
+            meta.setText(g.engine + "  ·  " + (g.entry.isEmpty() ? "待重新定位" : lastTime(g)));
+            favorite.setText(g.favorite ? (compact() ? "已选" : "已收藏") : "收藏");
+            favorite.setVisibility(g.removed ? View.GONE : View.VISIBLE);
+            String playLabel = compact() ? "启动" : "开始游戏";
+            start.setText(g.removed ? "恢复" : g.entry.isEmpty() ? "定位" : playLabel);
+            for (Button b : new Button[] {manage, favorite, start})
+                b.setContentDescription(b.getText() + "，" + g.title);
+            favorite.setContentDescription((g.favorite ? "取消收藏" : "收藏") + "，" + g.title);
+            String cover = g.customCover.isEmpty() ? g.cover : g.customCover;
+            art.setVisibility(cover.isEmpty() ? View.GONE : View.VISIBLE);
+            if (!cover.isEmpty()) covers.load(art, cover, null);
+            else art.setTag(null);
+            initial.setVisibility(cover.isEmpty() ? View.VISIBLE : View.GONE);
+            if (cover.isEmpty()) {
+                String name = g.title.isEmpty() ? "?" : g.title;
+                initial.setText(name.substring(0, name.offsetByCodePoints(0, 1)));
+                int[] tints = {LIGHT, 0xffe9e4f6, 0xffe1efeb, 0xfff9eadb};
+                surface(initial, tints[Math.floorMod(g.id.hashCode(), tints.length)], 12);
+            }
+        }
+    }
+
+    private void details(Game game) {
+        selected = game;
+        ScrollView scroll = new ScrollView(this);
+        scroll.setBackgroundColor(PAPER);
+        LinearLayout page = box(false);
+        pad(page, 20, 16);
+        scroll.addView(page);
+        button(page, "‹  返回游戏库", false, this::home);
+        space(page, 16);
+        ImageView art = new ImageView(this);
+        page.addView(art, -1, dp(170));
+        String cover = game.customCover.isEmpty() ? game.cover : game.customCover;
+        covers.load(art, cover, () -> notice("封面暂时无法读取，请重新选择图片。"));
+        label(page, game.title, 23, INK, true);
+        label(page, game.engine + "  ·  " + lastTime(game), 14, MUTED, false);
+        space(page, 12);
+        TextView path =
+                label(
+                        page,
+                        game.entry.isEmpty() ? "需要重新选择游戏文件夹" : game.displayPath(),
+                        14,
+                        MUTED,
+                        false);
+        path.setTextIsSelectable(true);
+        space(page, 18);
+        if (game.removed) {
+            button(page, "恢复到游戏库", true, () -> restore(game));
+        } else {
+            if (!game.entry.isEmpty()) button(page, "开始游戏", true, () -> launch(game));
+            space(page, 10);
+            button(page, "修改游戏名称", false, () -> rename(game));
+            space(page, 10);
+            button(
+                    page,
+                    "更换封面",
+                    false,
+                    () -> {
+                        pendingId = game.id;
+                        startActivityForResult(
+                                new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                                        .addCategory(Intent.CATEGORY_OPENABLE)
+                                        .setType("image/*"),
+                                PICK_IMAGE);
+                    });
+            if (!game.customCover.isEmpty()) {
+                space(page, 10);
+                button(page, "恢复默认封面", false, () -> changeCover(game, ""));
+            }
+            space(page, 10);
+            button(page, "重新定位游戏文件夹", false, () -> pickFolder(game));
+            space(page, 20);
+            button(
+                    page,
+                    "从游戏库移除",
+                    false,
+                    () ->
+                            new AlertDialog.Builder(this)
+                                    .setTitle("移除《" + game.title + "》？")
+                                    .setMessage("游戏文件和存档会保留，可在「已移除」中恢复记录。")
+                                    .setNegativeButton("取消", null)
+                                    .setPositiveButton(
+                                            "移除",
+                                            (d, w) -> {
+                                                game.removed = true;
+                                                store.save();
+                                                home();
+                                                notice("已移除，可在「已移除」中恢复。");
+                                            })
+                                    .show());
+        }
+        setContentView(scroll);
+    }
+
+    private void restore(Game game) {
+        game.removed = false;
+        store.save();
+        filter = 0;
+        query = "";
         home();
+        list.setSelection(visible.indexOf(game));
+        notice("已恢复《" + game.title + "》");
     }
-    private int dp(int n){ return Math.round(getResources().getDisplayMetrics().density*n); }
-    private LinearLayout column(){ LinearLayout v=new LinearLayout(this); v.setOrientation(1); return v; }
-    private void pad(View v,int n){ int p=dp(n); v.setPadding(p,p,p,p); }
-    private void surface(View v,int color,int radius){
-        GradientDrawable bg=new GradientDrawable(); bg.setColor(color); bg.setCornerRadius(dp(radius)); v.setBackground(bg);
+
+    private void rename(Game game) {
+        EditText input = new EditText(this);
+        input.setSingleLine();
+        input.setFilters(new InputFilter[] {new InputFilter.LengthFilter(100)});
+        input.setText(game.title);
+        input.selectAll();
+        AlertDialog dialog =
+                new AlertDialog.Builder(this)
+                        .setTitle("修改显示名称")
+                        .setView(input)
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("保存", null)
+                        .show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(
+                        v -> {
+                            String name = input.getText().toString().trim();
+                            if (name.isEmpty()) {
+                                input.setError("请输入游戏名称");
+                                return;
+                            }
+                            game.title = name;
+                            query = "";
+                            store.save();
+                            dialog.dismiss();
+                            details(game);
+                        });
     }
-    private void begin(boolean inner){
-        detail=inner;
-        ScrollView sc=new ScrollView(this); sc.setBackgroundColor(PAPER);
-        page=column(); pad(page,20); sc.addView(page); setContentView(sc);
+
+    private void changeCover(Game game, String address) {
+        String old = game.customCover;
+        game.customCover = address;
+        store.save();
+        releaseUnused(old);
+        details(game);
     }
-    private TextView label(LinearLayout parent,String value,int size,int color,boolean bold){
-        TextView t=new TextView(this); t.setText(value); t.setTextColor(color); t.setTextSize(size);
-        if(bold)t.setTypeface(Typeface.DEFAULT,Typeface.BOLD);
-        parent.addView(t); return t;
-    }
-    private void gap(int size){ page.addView(new Space(this),1,dp(size)); }
-    private void action(LinearLayout parent,String title,Runnable task,boolean primary){
-        Button b=new Button(this); b.setText(title); b.setAllCaps(false); b.setTextColor(primary?WHITE:ROSE);
-        surface(b,primary?ROSE:0xfff1e3e9,14); b.setOnClickListener(v->task.run()); parent.addView(b);
-    }
-    private void home(){
-        begin(false);
-        label(page,"GalBox   /   游戏匣",17,ROSE,true); gap(18);
-        LinearLayout hero=new LinearLayout(this); surface(hero,WHITE,22); pad(hero,14);
-        hero.setGravity(Gravity.CENTER_VERTICAL); page.addView(hero);
-        LinearLayout greeting=column(); hero.addView(greeting,new LinearLayout.LayoutParams(0,-2,1));
-        label(greeting,"星乃的游戏室",24,INK,true);
-        label(greeting,"把喜欢的故事收进匣中。",14,MUTED,false);
-        ImageView art=new ImageView(this); art.setImageResource(R.drawable.hoshino); art.setContentDescription("星乃正面立绘");
-        art.setScaleType(ImageView.ScaleType.FIT_CENTER); hero.addView(art,dp(105),dp(145));
-        gap(18); action(page,scanning?"正在识别游戏…":"＋  导入游戏目录",()->pick(),true);
-        gap(24); label(page,"我的游戏库  ·  "+games.length(),21,INK,true); gap(12);
-        if(games.length()==0){
-            LinearLayout empty=column(); pad(empty,20); surface(empty,WHITE,18); page.addView(empty);
-            label(empty,"匣子里还没有游戏",17,INK,true);
-            label(empty,"点上方导入，选择一部已解压游戏的文件夹。下次打开就能在这里找到它。",15,MUTED,false);
+
+    private void releaseUnused(String address) {
+        if (address.isEmpty()) return;
+        for (Game g : store.games) {
+            if (address.equals(g.tree) || address.equals(g.customCover)) return;
         }
-        for(int i=0;i<games.length();i++){
-            JSONObject game=games.optJSONObject(i); if(game==null)continue;
-            LinearLayout card=column(); pad(card,18); surface(card,WHITE,18); page.addView(card);
-            label(card,game.optString("engine")+"   /   本地作品",13,ROSE,true);
-            label(card,game.optString("title"),22,INK,true);
-            if (!game.optString("entry").isEmpty()) action(card,"▶  开始游戏",()->launch(game),true);
-            card.setOnClickListener(v->show(game)); gap(10);
+        try {
+            getContentResolver()
+                    .releasePersistableUriPermission(
+                            Uri.parse(address), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException ignored) {
+            // The system may have revoked the grant when the source was moved.
         }
     }
-    private void pick(){
-        if(scanning)return;
-        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION),7);
+
+    private void pickFolder(Game target) {
+        if (job != null) return;
+        repairId = target == null ? null : target.id;
+        Intent intent =
+                new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                        .addFlags(
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                        | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        if (target != null)
+            intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse(target.tree));
+        startActivityForResult(intent, PICK_FOLDER);
     }
-    private String name(Uri doc){
-        try(Cursor c=getContentResolver().query(doc,new String[]{Document.COLUMN_DISPLAY_NAME},null,null,null)){
-            if(c!=null && c.moveToFirst())return c.getString(0);
-        }
-        throw new IllegalStateException();
-    }
-    private JSONObject scan(Uri tree) throws Exception {
-        String root=DocumentsContract.getTreeDocumentId(tree);
-        JSONObject result=new JSONObject().put("tree",tree.toString()).put("title",name(DocumentsContract.buildDocumentUriUsingTree(tree,root)));
-        ArrayDeque<String> todo=new ArrayDeque<>(); todo.add(root);
-        Set<String> seen=new HashSet<>(); String xp="",ons="",ren="";
-        while(!todo.isEmpty()){
-            String id=todo.removeFirst(); if(!seen.add(id))continue;
-            Uri children=DocumentsContract.buildChildDocumentsUriUsingTree(tree,id);
-            try(Cursor c=getContentResolver().query(children,new String[]{Document.COLUMN_DOCUMENT_ID,Document.COLUMN_DISPLAY_NAME,Document.COLUMN_MIME_TYPE},null,null,null)){
-                if(c==null)throw new IllegalStateException();
-                while(c.moveToNext()){
-                    String child=c.getString(0), file=c.getString(1).toLowerCase(Locale.ROOT);
-                    if(Document.MIME_TYPE_DIR.equals(c.getString(2))){todo.add(child);continue;}
-                    String uri=DocumentsContract.buildDocumentUriUsingTree(tree,child).toString();
-                    if(file.endsWith(".xp3") && (xp.isEmpty()||file.equals("data.xp3")))xp=uri;
-                    if(file.equals("nscript.dat"))ons=uri;
-                    if(file.endsWith(".rpa"))ren=uri;
-                }
+
+    @Override
+    protected void onActivityResult(int request, int status, Intent data) {
+        super.onActivityResult(request, status, data);
+        if (status != RESULT_OK || data == null || data.getData() == null) return;
+        Uri source = data.getData();
+        if (request == PICK_FOLDER) {
+            if (!"com.android.externalstorage.documents".equals(source.getAuthority())
+                    || !DocumentsContract.isTreeUri(source)
+                    || !DocumentsContract.getTreeDocumentId(source).startsWith("primary:")) {
+                retry("请在文件选择器左侧选择「手机内部存储」，再打开已解压的游戏目录。当前引擎需要本地路径。");
+                return;
             }
+            scan(source);
+        } else if (request == PICK_IMAGE) {
+            Game target = store.find(pendingId);
+            if (target != null && persist(source)) changeCover(target, source.toString());
         }
-        return result.put("engine",!xp.isEmpty()?"吉里吉里":!ons.isEmpty()?"ONScripter":!ren.isEmpty()?"Ren’Py":"待识别")
-            .put("entry",xp);
     }
-    protected void onActivityResult(int request,int status,Intent data){
-        super.onActivityResult(request,status,data);
-        if(request!=7||status!=RESULT_OK||data==null||data.getData()==null)return;
-        Uri tree=data.getData();
-        for(int i=0;i<games.length();i++)if(tree.toString().equals(games.optJSONObject(i).optString("tree"))){show(games.optJSONObject(i));return;}
-        scanning=true; home();
-        new Thread(()->{
-            try{
-                getContentResolver().takePersistableUriPermission(tree,Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                JSONObject item=scan(tree);
-                runOnUiThread(()->{if(isDestroyed())return; scanning=false; games.put(item); save(); show(item);});
-            }catch(Exception ex){
-                runOnUiThread(()->{if(isDestroyed())return; scanning=false; home(); message("读取失败","请重新选择可访问的本地游戏目录。");});
-            }
-        }).start();
+
+    private boolean persist(Uri source) {
+        try {
+            getContentResolver()
+                    .takePersistableUriPermission(source, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            return true;
+        } catch (SecurityException e) {
+            notice("无法保留访问权限，请从系统文件管理器重新选择。");
+            return false;
+        }
     }
-    private void save(){getPreferences(0).edit().putString("games",games.toString()).apply();}
-    private void message(String title,String text){new AlertDialog.Builder(this).setTitle(title).setMessage(text).setPositiveButton("知道了",null).show();}
-    private void show(JSONObject game){
-        begin(true); action(page,"‹  返回游戏库",this::home,false); gap(28);
-        label(page,"作品详情",14,ROSE,true); label(page,game.optString("title"),30,INK,true); gap(14);
-        label(page,"识别结果    "+game.optString("engine"),17,MUTED,false); gap(22);
-        if(!game.optString("entry").isEmpty())action(page,"▶  开始游戏",()->launch(game),true);
-        else label(page,"本版可尝试启动含 XP3 的作品。请检查是否选中了已解压游戏的完整目录。",15,MUTED,false);
-        gap(18); action(page,"从游戏库移除",()->new AlertDialog.Builder(this).setTitle("移除这部作品？")
-            .setMessage("只移除游戏库记录，原文件与存档会保留。").setNegativeButton("保留",null)
-            .setPositiveButton("移除",(d,w)->{
-                for(int i=0;i<games.length();i++)if(games.optJSONObject(i)==game){games.remove(i);break;}
-                save(); try{getContentResolver().releasePersistableUriPermission(Uri.parse(game.optString("tree")),Intent.FLAG_GRANT_READ_URI_PERMISSION);}catch(SecurityException ignored){}
-                home();
-            }).show(),false);
+
+    private void retry(String reason) {
+        new AlertDialog.Builder(this)
+                .setTitle("未添加游戏")
+                .setMessage(reason)
+                .setNegativeButton("返回", null)
+                .setPositiveButton("重新选择", (d, w) -> pickFolder(store.find(repairId)))
+                .show();
     }
-    private void launch(JSONObject game){
-        Uri entry = Uri.parse(game.optString("entry"));
-        if (!"com.android.externalstorage.documents".equals(entry.getAuthority()) ||
-                !DocumentsContract.getDocumentId(entry).startsWith("primary:")) {
-            message("请选择手机内部存储", "请从手机内部共享存储重新导入完整游戏目录。");
+
+    private void scan(Uri tree) {
+        FolderScanner task = new FolderScanner(getContentResolver(), tree);
+        job = task;
+        progress =
+                new AlertDialog.Builder(this)
+                        .setTitle("扫描游戏目录")
+                        .setMessage("正在查找游戏入口…")
+                        .setNegativeButton("取消扫描", (d, w) -> d.cancel())
+                        .setOnCancelListener(
+                                d -> {
+                                    task.cancellation.cancel();
+                                    job = null;
+                                })
+                        .show();
+        progress.setCanceledOnTouchOutside(false);
+        worker.execute(
+                () -> {
+                    try {
+                        task.scan(
+                                (folders, found) ->
+                                        runOnUiThread(
+                                                () -> {
+                                                    if (alive() && job == task)
+                                                        progress.setMessage(
+                                                                "已检查 "
+                                                                        + folders
+                                                                        + " 个文件夹，发现 "
+                                                                        + found
+                                                                        + " 个候选入口");
+                                                }));
+                    } catch (OperationCanceledException cancelled) {
+                        return;
+                    } catch (RuntimeException problem) {
+                        runOnUiThread(
+                                () -> {
+                                    if (!alive() || job != task) return;
+                                    progress.dismiss();
+                                    job = null;
+                                    retry("无法完整读取目录，请检查文件访问权限后重新选择。");
+                                });
+                        return;
+                    }
+                    runOnUiThread(
+                            () -> {
+                                if (!alive() || job != task) return;
+                                progress.dismiss();
+                                preview(task);
+                            });
+                });
+    }
+
+    private void preview(FolderScanner task) {
+        Game target = store.find(repairId);
+        ImportPlan plan = new ImportPlan(store, task, target);
+        if (plan.choices.isEmpty()) {
+            job = null;
+            if (plan.onlyDuplicates) notice("发现的作品都在游戏库中。");
+            else retry(plan.notes + "\n请选择含 data.xp3 的完整目录。压缩包请先解压，重新定位时请避开其他已入库的作品。");
             return;
         }
+        boolean[] checked = plan.checked;
+        String[] names = plan.labels;
+        String title = target == null ? "选择要添加的游戏" : "为《" + target.title + "》选择新入口";
+        LinearLayout heading = box(false);
+        pad(heading, 20, 14);
+        label(heading, title, 19, INK, true);
+        if (!plan.notes.isEmpty()) label(heading, plan.notes, 14, MUTED, false);
+        AlertDialog.Builder builder =
+                new AlertDialog.Builder(this)
+                        .setCustomTitle(heading)
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton(target == null ? "加入游戏库" : "确认定位", null);
+        if (target == null) {
+            builder.setMultiChoiceItems(names, checked, (d, i, on) -> checked[i] = on);
+        } else {
+            Arrays.fill(checked, false);
+            builder.setSingleChoiceItems(
+                    names,
+                    -1,
+                    (d, i) -> {
+                        Arrays.fill(checked, false);
+                        checked[i] = true;
+                    });
+        }
+        AlertDialog dialog = builder.create();
+        dialog.setOnDismissListener(
+                d -> {
+                    if (job == task) job = null;
+                });
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(
+                        v -> {
+                            List<Game> picked;
+                            try {
+                                picked = plan.selection();
+                            } catch (IllegalArgumentException invalid) {
+                                notice(invalid.getMessage());
+                                return;
+                            }
+                            if (!persist(task.tree)) return;
+                            for (String address : plan.apply(store, picked)) releaseUnused(address);
+                            dialog.dismiss();
+                            job = null;
+                            repairId = null;
+                            query = "";
+                            filter = 0;
+                            home();
+                            notice(
+                                    target == null
+                                            ? "已加入 " + picked.size() + " 部游戏"
+                                            : "已更新位置，保留了原来的名称和收藏。");
+                        });
+    }
+
+    private void launch(Game game) {
+        if (checking) return;
         if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            pendingEntry = entry;
-            requestPermissions(new String[]{android.Manifest.permission.READ_EXTERNAL_STORAGE,
-                    android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 8);
+                != PackageManager.PERMISSION_GRANTED) {
+            pendingId = game.id;
+            requestPermissions(
+                    new String[] {
+                        android.Manifest.permission.READ_EXTERNAL_STORAGE,
+                        android.Manifest.permission.WRITE_EXTERNAL_STORAGE
+                    },
+                    ACCESS);
             return;
         }
-        play(entry);
+        checking = true;
+        Uri entry = Uri.parse(game.entry);
+        worker.execute(
+                () -> {
+                    boolean readable = GameFiles.resolve(entry) != null;
+                    runOnUiThread(
+                            () -> {
+                                checking = false;
+                                if (!alive() || game.removed) return;
+                                if (!readable) {
+                                    new AlertDialog.Builder(this)
+                                            .setTitle("找不到《" + game.title + "》的启动文件")
+                                            .setMessage(
+                                                    "文件可能已移动或无法读取。重新选择游戏目录即可保留名称和收藏。\n"
+                                                            + game.displayPath())
+                                            .setPositiveButton("重新定位", (d, w) -> pickFolder(game))
+                                            .setNegativeButton("返回", null)
+                                            .show();
+                                    return;
+                                }
+                                try {
+                                    startActivity(
+                                            new Intent(this, GameActivity.class)
+                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                    .putExtra("entry", entry));
+                                    game.lastPlayed = System.currentTimeMillis();
+                                    store.save();
+                                    if (selected != null) home();
+                                    else refresh();
+                                } catch (ActivityNotFoundException | SecurityException e) {
+                                    notice("无法打开内置引擎，请检查权限或重新安装完整应用。");
+                                }
+                            });
+                });
     }
 
-    private Uri pendingEntry;
-
-    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+    @Override
+    public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(request, permissions, results);
-        if (request != 8) return;
-        Uri entry = pendingEntry;
-        pendingEntry = null;
+        if (request != ACCESS) return;
+        Game game = store.find(pendingId);
+        pendingId = null;
         if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
-                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            message("需要文件访问权限", "内置引擎需要读取游戏资源并在游戏目录保存进度。请在系统设置中为 GalBox 允许文件访问后重试。");
-        } else if (entry != null) {
-            play(entry);
-        }
+                != PackageManager.PERMISSION_GRANTED) {
+            new AlertDialog.Builder(this)
+                    .setTitle("允许访问游戏目录")
+                    .setMessage("内置引擎需要读取同目录资源并保存游戏进度。授权后请再次点「开始游戏」。")
+                    .setPositiveButton(
+                            "打开设置",
+                            (d, w) ->
+                                    startActivity(
+                                            new Intent(
+                                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                                    Uri.parse("package:" + getPackageName()))))
+                    .setNegativeButton("取消", null)
+                    .show();
+        } else if (game != null) launch(game);
     }
 
-    private void play(Uri entry) {
-        startActivity(new Intent(this, GameActivity.class)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                .putExtra("entry", entry));
+    @Override
+    public void onBackPressed() {
+        if (selected != null) home();
+        else if (!query.isEmpty() || filter != 0) {
+            query = "";
+            filter = 0;
+            home();
+        } else super.onBackPressed();
     }
-    @Override public void onBackPressed(){if(detail)home();else super.onBackPressed();}
 }

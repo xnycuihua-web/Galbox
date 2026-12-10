@@ -2,33 +2,26 @@ package cn.galbox;
 
 import android.net.Uri;
 import android.os.Bundle;
-import android.os.Environment;
-import android.provider.DocumentsContract;
 import android.widget.Toast;
+
 import org.tvp.kirikiri2.KR2Activity;
+
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.Locale;
 
 public final class GameActivity extends KR2Activity {
     private static volatile GameActivity pending;
     private byte[] path;
     private int frames;
 
-    @Override public void onCreate(Bundle state) {
+    @Override
+    public void onCreate(Bundle state) {
         super.onCreate(state);
         try {
             Uri entry = getIntent().getParcelableExtra("entry");
-            if (entry == null || !"com.android.externalstorage.documents".equals(entry.getAuthority()))
-                throw new IOException();
-            String id = DocumentsContract.getDocumentId(entry);
-            if (!id.startsWith("primary:")) throw new IOException();
-            File root = Environment.getExternalStorageDirectory().getCanonicalFile();
-            File file = new File(root, id.substring(8)).getCanonicalFile();
-            if (!file.getPath().startsWith(root.getPath() + "/") || !file.isFile() ||
-                    !file.canRead() || !file.getName().toLowerCase(Locale.ROOT).endsWith(".xp3"))
-                throw new IOException();
+            File file = GameFiles.resolve(entry);
+            if (file == null) throw new IOException();
             System.loadLibrary("galbox");
             path = (file.getPath() + '\0').getBytes(StandardCharsets.UTF_8);
             pending = this;
@@ -40,10 +33,11 @@ public final class GameActivity extends KR2Activity {
     }
 
     private void fail(String message) {
-        runOnUiThread(() -> {
-            Toast.makeText(this, message, Toast.LENGTH_LONG).show();
-            finish();
-        });
+        runOnUiThread(
+                () -> {
+                    Toast.makeText(this, message, Toast.LENGTH_LONG).show();
+                    finish();
+                });
     }
 
     // Run once on the GL thread after initial scene setup.
