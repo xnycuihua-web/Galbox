@@ -14,11 +14,26 @@ public final class GameActivity extends KR2Activity {
     private static volatile GameActivity pending;
     private byte[] path;
     private int frames;
+    private long attempt;
+    private static SaveGuard guard;
 
     @Override
     public void onCreate(Bundle state) {
-        super.onCreate(state);
+        attempt = getIntent().getLongExtra("attempt", 0);
+        LaunchReport.record(this, attempt, "");
         try {
+            super.onCreate(state);
+        } catch (UnsatisfiedLinkError error) {
+            LaunchReport.record(this, attempt, LaunchReport.LINK);
+            throw error;
+        }
+        try {
+            try {
+                if (guard == null) guard = new SaveGuard(getFilesDir());
+            } catch (IOException busy) {
+                fail(busy.getMessage());
+                return;
+            }
             Uri entry = getIntent().getParcelableExtra("entry");
             File file = GameFiles.resolve(entry);
             if (file == null) throw new IOException();
@@ -26,13 +41,14 @@ public final class GameActivity extends KR2Activity {
             path = (file.getPath() + '\0').getBytes(StandardCharsets.UTF_8);
             pending = this;
         } catch (IOException | IllegalArgumentException | SecurityException ex) {
-            fail("无法读取 XP3，请检查文件位置和存储权限。");
+            fail(LaunchReport.FILE);
         } catch (UnsatisfiedLinkError ex) {
-            fail("内置引擎加载失败，请重新安装完整的 GalBox。");
+            fail(LaunchReport.LINK);
         }
     }
 
     private void fail(String message) {
+        LaunchReport.record(this, attempt, message);
         runOnUiThread(
                 () -> {
                     Toast.makeText(this, message, Toast.LENGTH_LONG).show();
@@ -45,7 +61,11 @@ public final class GameActivity extends KR2Activity {
         GameActivity game = pending;
         if (game == null || ++game.frames < 3) return;
         pending = null;
-        if (!startProject(game.path)) game.fail("引擎无法启动该游戏，请检查游戏目录和存档权限。");
+        try {
+            if (!startProject(game.path)) game.fail(LaunchReport.START);
+        } catch (UnsatisfiedLinkError error) {
+            game.fail(LaunchReport.LINK);
+        }
     }
 
     private static native boolean startProject(byte[] path);

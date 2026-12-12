@@ -15,6 +15,8 @@ import android.widget.*;
 
 import org.json.JSONException;
 
+import java.io.File;
+import java.io.IOException;
 import java.text.Collator;
 import java.text.DateFormat;
 import java.util.*;
@@ -74,6 +76,43 @@ public class LibraryActivity extends Activity {
         else details(selected);
         if (store.recovered) notice("已恢复上一次有效的游戏库，请核对最近的更改。");
         if (state != null && state.containsKey("scan")) scan(Uri.parse(state.getString("scan")));
+    }
+
+    private boolean reportActive;
+
+    @Override
+    protected void onPause() {
+        reportActive = false;
+        super.onPause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        reportActive = true;
+        long attempt = getPreferences(0).getLong("attempt", 0);
+        if (store == null || attempt <= 0) return;
+        worker.execute(() -> {
+            String failure = LaunchReport.read(this, attempt);
+            if (failure == null) return;
+            runOnUiThread(() -> {
+                if (!alive() || isDestroyed() || !reportActive
+                        || getPreferences(0).getLong("attempt", 0) != attempt) return;
+                Game game = store.find(getPreferences(0).getString("attemptGame", ""));
+                AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+                        .setTitle(game == null ? "游戏运行异常" : "《" + game.title + "》运行异常")
+                        .setMessage(failure)
+                        .setNegativeButton("返回游戏库", null);
+                if (game != null && !game.removed) {
+                    if (LaunchReport.FILE.equals(failure))
+                        dialog.setPositiveButton("重新定位", (d, w) -> pickFolder(game));
+                    else dialog.setPositiveButton("重试", (d, w) -> launch(game));
+                }
+                dialog.show();
+                getPreferences(0).edit().remove("attempt").remove("attemptGame").apply();
+                LaunchReport.report(this, attempt).delete();
+            });
+        });
     }
 
     @Override
@@ -232,7 +271,7 @@ public class LibraryActivity extends Activity {
         LinearLayout filters = box(true);
         page.addView(filters);
         tabs.clear();
-        for (String name : new String[] {"全部", "收藏", "已移除"}) {
+        for (String name : new String[] {"全部", "收藏", "最近", "已移除"}) {
             int index = tabs.size();
             if (index > 0) space(filters, 6);
             Button tab =
@@ -245,6 +284,7 @@ public class LibraryActivity extends Activity {
                                 refresh();
                             });
             tab.setLayoutParams(flex());
+            pad(tab, 2, 4);
             tabs.add(tab);
         }
         space(page, 10);
@@ -282,7 +322,8 @@ public class LibraryActivity extends Activity {
         int active = 0;
         for (Game game : store.games) {
             if (!game.removed) active++;
-            if (game.removed != (filter == 2) || (filter == 1 && !game.favorite)) continue;
+            if (game.removed != (filter == 3) || (filter == 1 && !game.favorite)) continue;
+            if (filter == 2 && game.lastPlayed <= 0) continue;
             if ((game.title + " " + game.displayPath()).toLowerCase(Locale.ROOT).contains(key))
                 visible.add(game);
         }
@@ -300,7 +341,8 @@ public class LibraryActivity extends Activity {
         empty.setVisibility(visible.isEmpty() ? View.VISIBLE : View.GONE);
         if (!key.isEmpty()) empty.setText("没找到匹配的作品，试试其他名称或清空搜索。");
         else if (filter == 1) empty.setText("还没有收藏。点游戏旁的「收藏」，就能在这里找到它。");
-        else if (filter == 2) empty.setText("这里可以恢复移除的游戏记录。");
+        else if (filter == 2) empty.setText("还没有启动记录。回到「全部」启动游戏后，就能在这里找到它。");
+        else if (filter == 3) empty.setText("这里可以恢复移除的游戏记录。");
         else empty.setText("第一次添加游戏？\n点「＋ 添加游戏」，选择一部已解压的游戏，或选择装有多部游戏的文件夹。");
         ((Cards) list.getAdapter()).notifyDataSetChanged();
         list.setSelection(0);
@@ -365,8 +407,9 @@ public class LibraryActivity extends Activity {
             top.setOnClickListener(v -> details(item));
             space(row, 12);
             row.addView(actions);
-            manage = button(actions, "管理", false, () -> details(item));
-            manage.setLayoutParams(flex());
+            manage = button(actions, "管理存档", false, () -> details(item));
+            manage.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1.35f));
+            pad(manage, 2, 4);
             space(actions, 6);
             favorite =
                     button(
@@ -452,6 +495,21 @@ public class LibraryActivity extends Activity {
         } else {
             if (!game.entry.isEmpty()) button(page, "开始游戏", true, () -> launch(game));
             space(page, 10);
+            button(page, "存档备份与恢复", false, () -> saves(game, null, false));
+            space(page, 10);
+            if (game.lastPlayed > 0) {
+                button(page, "清除这款游戏的启动记录", false, () ->
+                        new AlertDialog.Builder(this)
+                                .setTitle("清除启动记录？")
+                                .setMessage("《" + game.title + "》将从「最近」中消失。游戏、收藏和存档都会保留。")
+                                .setNegativeButton("取消", null)
+                                .setPositiveButton("清除", (dialog, which) -> {
+                                    game.lastPlayed = 0;
+                                    store.save();
+                                    home();
+                                }).show());
+                space(page, 10);
+            }
             button(page, "修改游戏名称", false, () -> rename(game));
             space(page, 10);
             button(
@@ -723,6 +781,78 @@ public class LibraryActivity extends Activity {
                         });
     }
 
+    private String snapshotName(File item) {
+        String[] parts = item.getName().split("-");
+        return ("A".equals(parts[1]) ? "恢复前自动备份" : "手动备份") + "  ·  "
+                + new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA)
+                        .format(new Date(Long.parseLong(parts[0])));
+    }
+
+    private void saves(Game game, File restore, boolean create) {
+        AlertDialog busy = new AlertDialog.Builder(this)
+                .setMessage(restore != null ? "正在校验并恢复，请勿关闭应用…" :
+                        create ? "正在复制并校验存档…" : "正在检查存档…")
+                .setCancelable(false).show();
+        worker.execute(() -> {
+            try {
+                File entry = GameFiles.resolve(Uri.parse(game.entry));
+                if (entry == null) throw new IOException("请先检查存储权限，并在管理页重新定位游戏目录。");
+                SaveVault vault = new SaveVault(entry.getParentFile(), new File(getFilesDir(), "saves"), game.id);
+                File[] items;
+                boolean found;
+                try (SaveGuard guard = new SaveGuard(getFilesDir())) {
+                    if (create) vault.backup(false);
+                    if (restore != null) vault.restore(restore);
+                    items = vault.list();
+                    File[] files = vault.live.listFiles();
+                    found = files != null && files.length > 0;
+                }
+                runOnUiThread(() -> {
+                    busy.dismiss();
+                    if (!alive()) return;
+                    String result = create ? "备份已校验并保存。\n" : restore != null ? "已恢复。请进入游戏读取存档。\n" : "";
+                    LinearLayout panel = box(false);
+                    pad(panel, 20, 12);
+                    label(panel, result + (found ? "已找到 savedata 文件夹。请先在游戏内保存并退出。" :
+                            "尚未找到存档。请先在游戏中保存并退出，或从下方备份恢复。")
+                            + "\n备份仅在本机，卸载或清除应用数据会丢失。", 14, MUTED, false);
+                    space(panel, 10);
+                    AlertDialog dialog = new AlertDialog.Builder(this).setTitle("《" + game.title + "》存档")
+                            .setNegativeButton("关闭", null).create();
+                    button(panel, "立即备份", true, () -> {
+                        dialog.dismiss();
+                        saves(game, null, true);
+                    }).setEnabled(found);
+                    space(panel, 12);
+                    label(panel, items.length == 0 ? "暂无备份" : "选择备份恢复 · " + items.length + " 份", 15, INK, true);
+                    for (File item : items) {
+                        space(panel, 8);
+                        button(panel, snapshotName(item), false, () ->
+                                new AlertDialog.Builder(this).setTitle("恢复《" + game.title + "》？")
+                                        .setMessage(snapshotName(item) + "\n\n将替换以下目录中的全部进度和设置，包含新增的存档槽。现有非空存档会先自动备份。\n\n"
+                                                + game.folder() + "/savedata")
+                                        .setNegativeButton("取消", null)
+                                        .setPositiveButton("确认恢复", (d, w) -> {
+                                            dialog.dismiss();
+                                            saves(game, item, false);
+                                        }).show());
+                    }
+                    ScrollView scroll = new ScrollView(this);
+                    scroll.addView(panel);
+                    dialog.setView(scroll);
+                    dialog.show();
+                });
+            } catch (IOException | RuntimeException error) {
+                runOnUiThread(() -> {
+                    busy.dismiss();
+                    if (alive()) new AlertDialog.Builder(this).setTitle("存档操作未完成")
+                            .setMessage("请检查可用空间和目录读写权限。\n" + error.getMessage())
+                            .setPositiveButton("知道了", null).show();
+                });
+            }
+        });
+    }
+
     private void launch(Game game) {
         if (checking) return;
         if (checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
@@ -757,11 +887,17 @@ public class LibraryActivity extends Activity {
                                     return;
                                 }
                                 try {
+                                    long attempt = System.currentTimeMillis();
                                     startActivity(
                                             new Intent(this, GameActivity.class)
+                                                    .putExtra("attempt", attempt)
                                                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                                     .putExtra("entry", entry));
-                                    game.lastPlayed = System.currentTimeMillis();
+                                    long previous = getPreferences(0).getLong("attempt", 0);
+                                    LaunchReport.report(this, previous).delete();
+                                    getPreferences(0).edit().putLong("attempt", attempt)
+                                            .putString("attemptGame", game.id).apply();
+                                    game.lastPlayed = attempt;
                                     store.save();
                                     if (selected != null) home();
                                     else refresh();
