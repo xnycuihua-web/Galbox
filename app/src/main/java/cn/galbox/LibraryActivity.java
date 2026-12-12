@@ -941,14 +941,14 @@ public class LibraryActivity extends Activity {
                     panel.addView(auto);
                     label(panel, "内容未变化时跳过。手动备份和恢复前保护副本不参与轮换。", 13, MUTED, false);
                     space(panel, 10);
-                    button(panel, "立即备份", true, () -> {
+                    button(panel, "备份当前存档", true, () -> {
                         dialog.dismiss();
                         saves(game, null, true);
                     }).setEnabled(found);
                     space(panel, 8);
                     LinearLayout transfers = box(true);
                     panel.addView(transfers);
-                    Button load = button(transfers, "导入存档", false, () -> {
+                    Button load = button(transfers, "导入外部存档", false, () -> {
                         transferGame = game.id;
                         dialog.dismiss();
                         startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
@@ -956,11 +956,13 @@ public class LibraryActivity extends Activity {
                     });
                     load.setLayoutParams(flex());
                     space(transfers, 8);
-                    Button send = button(transfers, "导出存档", false, () -> chooseExport(game, null, dialog));
+                    Button send = button(transfers, "导出当前存档", false, () -> chooseExport(game, null, dialog));
                     send.setLayoutParams(flex());
+                    pad(load, 2, 4);
+                    pad(send, 2, 4);
                     send.setEnabled(found);
                     space(panel, 8);
-                    label(panel, "导出当前进度为 .gbsave 文件。导入后需在历史备份中选择恢复。", 13, MUTED, false);
+                    label(panel, "备份和导出包含 savedata 目录中已保存的全部存档槽及相关数据，不包含尚未保存的游戏进度。\n导出为 .gbsave 文件。导入后，请在历史备份中选择恢复。", 13, MUTED, false);
                     space(panel, 16);
                     label(panel, "历史备份 · " + items.length + " 份", 15, INK, true);
                     for (File item : items) {
