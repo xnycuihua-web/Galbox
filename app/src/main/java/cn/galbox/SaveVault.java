@@ -16,7 +16,7 @@ final class SaveVault {
 
     File[] list() throws IOException {
         Files.createDirectories(root.toPath());
-        File[] items = root.listFiles(f -> f.isDirectory() && f.getName().matches("[0-9]+-[AB]-[a-f0-9]{64}"));
+        File[] items = root.listFiles(f -> f.isDirectory() && f.getName().matches("[0-9]+-[ABCI]-[a-f0-9]{64}"));
         if (items == null) throw new IOException("无法读取备份");
         Arrays.sort(items, Comparator.reverseOrder());
         return items;
@@ -44,7 +44,7 @@ final class SaveVault {
         }
     }
 
-    private static String digest(File folder) throws IOException {
+    static String digest(File folder) throws IOException {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             try (DataOutputStream out = new DataOutputStream(new DigestOutputStream(
@@ -61,7 +61,7 @@ final class SaveVault {
         copy(from, to, new DataOutputStream(new OutputStream() { public void write(int b) {} }), 0);
     }
 
-    private static void clean(File file) {
+    static void clean(File file) {
         if (!Files.isSymbolicLink(file.toPath()) && file.isDirectory()) {
             File[] children = file.listFiles();
             if (children != null) for (File child : children) clean(child);
@@ -70,6 +70,26 @@ final class SaveVault {
     }
 
     File backup(boolean automatic) throws IOException {
+        return snapshot(automatic ? "A" : "B");
+    }
+
+    void afterExit() throws IOException {
+        File[] entries = live.listFiles();
+        if (entries == null || entries.length == 0) return;
+        String sum = digest(live);
+        for (File item : list()) {
+            if (item.getName().contains("-C-")) {
+                if (item.getName().endsWith(sum) && sum.equals(digest(item))) return;
+                break;
+            }
+        }
+        snapshot("C");
+        int count = 0;
+        for (File item : list())
+            if (item.getName().contains("-C-") && ++count > 3) clean(item);
+    }
+
+    private File snapshot(String type) throws IOException {
         Files.createDirectories(root.toPath());
         File[] contents = live.listFiles();
         if (contents == null || contents.length == 0)
@@ -79,7 +99,7 @@ final class SaveVault {
             duplicate(live, tmp);
             String sum = digest(tmp);
             if (!sum.equals(digest(live))) throw new IOException("存档发生变化，请退出游戏后重试");
-            File dest = new File(root, System.currentTimeMillis() + (automatic ? "-A-" : "-B-") + sum);
+            File dest = new File(root, System.currentTimeMillis() + "-" + type + "-" + sum);
             Files.move(tmp.toPath(), dest.toPath());
             return dest;
         } finally { clean(tmp); }

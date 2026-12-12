@@ -42,6 +42,10 @@ final class LaunchReport {
                 if (exit.getTimestamp() < time ||
                         !(context.getPackageName() + ":game").equals(exit.getProcessName())) continue;
                 switch (exit.getReason()) {
+                    case ApplicationExitInfo.REASON_EXIT_SELF:
+                        if (exit.getStatus() == 0)
+                            new File(context.getFilesDir(), "clean-" + time).createNewFile();
+                        return null;
                     case ApplicationExitInfo.REASON_CRASH_NATIVE:
                         return "游戏进程发生原生崩溃。请检查游戏资源是否完整。若可重复出现，请记录触发步骤和游戏版本。";
                     case ApplicationExitInfo.REASON_CRASH:

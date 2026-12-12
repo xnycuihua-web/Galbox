@@ -66,6 +66,8 @@ public class LibraryActivity extends Activity {
         }
         sort = getPreferences(0).getInt("sort", 0);
         if (state != null) {
+            transferGame = state.getString("transferGame");
+            exportName = state.getString("exportName");
             pendingId = state.getString("pending");
             repairId = state.getString("repair");
             query = state.getString("query", "");
@@ -79,6 +81,9 @@ public class LibraryActivity extends Activity {
     }
 
     private boolean reportActive;
+    private static final int IMPORT_SAVE = 41, EXPORT_SAVE = 42;
+    private String transferGame, exportName;
+
 
     @Override
     protected void onPause() {
@@ -91,10 +96,13 @@ public class LibraryActivity extends Activity {
         super.onResume();
         reportActive = true;
         long attempt = getPreferences(0).getLong("attempt", 0);
-        if (store == null || attempt <= 0) return;
+        if (store == null || attempt <= 0 || getPreferences(0).getLong("backedUpAttempt", 0) == attempt) return;
         worker.execute(() -> {
             String failure = LaunchReport.read(this, attempt);
-            if (failure == null) return;
+            if (failure == null) {
+                backupAfterExit(attempt);
+                return;
+            }
             runOnUiThread(() -> {
                 if (!alive() || isDestroyed() || !reportActive
                         || getPreferences(0).getLong("attempt", 0) != attempt) return;
@@ -118,6 +126,8 @@ public class LibraryActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
+        state.putString("transferGame", transferGame);
+        state.putString("exportName", exportName);
         state.putString("pending", pendingId);
         state.putString("repair", repairId);
         state.putString("query", query);
@@ -407,7 +417,7 @@ public class LibraryActivity extends Activity {
             top.setOnClickListener(v -> details(item));
             space(row, 12);
             row.addView(actions);
-            manage = button(actions, "管理存档", false, () -> details(item));
+            manage = button(actions, "管理", false, () -> details(item));
             manage.setLayoutParams(new LinearLayout.LayoutParams(0, -2, 1.35f));
             pad(manage, 2, 4);
             space(actions, 6);
@@ -495,7 +505,7 @@ public class LibraryActivity extends Activity {
         } else {
             if (!game.entry.isEmpty()) button(page, "开始游戏", true, () -> launch(game));
             space(page, 10);
-            button(page, "存档备份与恢复", false, () -> saves(game, null, false));
+            button(page, "存档管理 · 自动备份与迁移", false, () -> saves(game, null, false));
             space(page, 10);
             if (game.lastPlayed > 0) {
                 button(page, "清除这款游戏的启动记录", false, () ->
@@ -632,6 +642,11 @@ public class LibraryActivity extends Activity {
         super.onActivityResult(request, status, data);
         if (status != RESULT_OK || data == null || data.getData() == null) return;
         Uri source = data.getData();
+        if (request == IMPORT_SAVE || request == EXPORT_SAVE) {
+            Game game = store.find(transferGame);
+            if (game != null && !game.removed) transfer(game, source, request == EXPORT_SAVE ? exportName : null);
+            return;
+        }
         if (request == PICK_FOLDER) {
             if (!"com.android.externalstorage.documents".equals(source.getAuthority())
                     || !DocumentsContract.isTreeUri(source)
@@ -781,9 +796,78 @@ public class LibraryActivity extends Activity {
                         });
     }
 
+    private void backupAfterExit(long attempt) {
+        File marker = new File(getFilesDir(), "clean-" + attempt);
+        for (int i = 0; i < 8 && !marker.exists(); i++) SystemClock.sleep(100);
+        if (!marker.exists()) {
+            if (LaunchReport.read(this, attempt) != null || !marker.exists()) return;
+        }
+        String id = getPreferences(0).getString("attemptGame", "");
+        if (getPreferences(0).getLong("attempt", 0) != attempt) return;
+        for (int i = 0; i < 12; i++) {
+            try (SaveGuard guard = new SaveGuard(getFilesDir())) {
+                if (!marker.exists() || getPreferences(0).getLong("attempt", 0) != attempt) return;
+                if (getPreferences(0).getBoolean("auto-" + id, true)) {
+                    File entry = GameFiles.resolve(Uri.parse(getPreferences(0).getString("attemptEntry", "")));
+                    if (entry == null) throw new IOException("游戏目录不可读");
+                    new SaveVault(entry.getParentFile(), new File(getFilesDir(), "saves"), id).afterExit();
+                }
+                if (getPreferences(0).getLong("attempt", 0) == attempt) {
+                    getPreferences(0).edit().putLong("backedUpAttempt", attempt).apply();
+                }
+                marker.delete();
+                return;
+            } catch (IOException | RuntimeException error) {
+                if (error instanceof SaveGuard.Busy && i < 11) { SystemClock.sleep(100); continue; }
+                runOnUiThread(() -> { if (alive()) notice("自动备份未完成，请在管理中检查空间和目录权限。"); });
+                return;
+            }
+        }
+    }
+
+    private void transfer(Game game, Uri uri, String name) {
+        AlertDialog busy = new AlertDialog.Builder(this).setMessage(name == null ? "正在校验导入文件…" : "正在导出…")
+                .setCancelable(false).show();
+        worker.execute(() -> {
+            try (SaveGuard guard = new SaveGuard(getFilesDir())) {
+                File entry = GameFiles.resolve(Uri.parse(game.entry));
+                if (entry == null) throw new IOException("请重新定位游戏目录");
+                SaveVault vault = new SaveVault(entry.getParentFile(), new File(getFilesDir(), "saves"), game.id);
+                if (name == null) {
+                    try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+                        if (in == null) throw new IOException("文件不可读");
+                        new SaveTransfer().importFrom(entry, vault, in);
+                    }
+                } else {
+                    File item = new File(vault.root, name);
+                    if (!Arrays.asList(vault.list()).contains(item)) throw new IOException("备份已不存在");
+                    try (java.io.OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                        if (out == null) throw new IOException("无法写入目标位置");
+                        new SaveTransfer().exportTo(entry, item, out);
+                    }
+                }
+                runOnUiThread(() -> {
+                    busy.dismiss();
+                    if (!alive()) return;
+                    notice(name == null ? "已导入备份，选择它并确认恢复后生效。" : "备份已导出");
+                    saves(game, null, false);
+                });
+            } catch (IOException | RuntimeException error) {
+                runOnUiThread(() -> {
+                    busy.dismiss();
+                    if (alive()) new AlertDialog.Builder(this).setTitle("存档传输未完成")
+                            .setMessage(error.getMessage() == null ? "请检查文件完整性及读写权限。" : error.getMessage())
+                            .setPositiveButton("关闭", null).show();
+                });
+            }
+        });
+    }
+
     private String snapshotName(File item) {
         String[] parts = item.getName().split("-");
-        return ("A".equals(parts[1]) ? "恢复前自动备份" : "手动备份") + "  ·  "
+        String kind = "A".equals(parts[1]) ? "恢复前保护" : "C".equals(parts[1]) ? "退出自动备份"
+                : "I".equals(parts[1]) ? "导入备份" : "手动备份";
+        return kind + "  ·  "
                 + new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA)
                         .format(new Date(Long.parseLong(parts[0])));
     }
@@ -815,22 +899,46 @@ public class LibraryActivity extends Activity {
                     pad(panel, 20, 12);
                     label(panel, result + (found ? "已找到 savedata 文件夹。请先在游戏内保存并退出。" :
                             "尚未找到存档。请先在游戏中保存并退出，或从下方备份恢复。")
-                            + "\n备份仅在本机，卸载或清除应用数据会丢失。", 14, MUTED, false);
+                            + "\n本机备份随卸载或清除数据丢失，换机前请导出。", 14, MUTED, false);
                     space(panel, 10);
                     AlertDialog dialog = new AlertDialog.Builder(this).setTitle("《" + game.title + "》存档")
                             .setNegativeButton("关闭", null).create();
+                    CheckBox auto = new CheckBox(this);
+                    auto.setText("退出游戏后自动备份（仅保留最近 3 份）");
+                    auto.setTextColor(INK);
+                    auto.setChecked(getPreferences(0).getBoolean("auto-" + game.id, true));
+                    auto.setOnCheckedChangeListener((v, checked) ->
+                            getPreferences(0).edit().putBoolean("auto-" + game.id, checked).apply());
+                    panel.addView(auto);
+                    label(panel, "内容未变化时跳过。手动备份和恢复前保护副本不参与轮换。", 13, MUTED, false);
+                    space(panel, 10);
+                    button(panel, "导入 .gbsave 备份", false, () -> {
+                        transferGame = game.id;
+                        dialog.dismiss();
+                        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                                .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), IMPORT_SAVE);
+                    });
+                    space(panel, 8);
                     button(panel, "立即备份", true, () -> {
                         dialog.dismiss();
                         saves(game, null, true);
                     }).setEnabled(found);
                     space(panel, 12);
-                    label(panel, items.length == 0 ? "暂无备份" : "选择备份恢复 · " + items.length + " 份", 15, INK, true);
+                    label(panel, items.length == 0 ? "暂无备份" : "选择备份恢复或导出 · " + items.length + " 份", 15, INK, true);
                     for (File item : items) {
                         space(panel, 8);
                         button(panel, snapshotName(item), false, () ->
                                 new AlertDialog.Builder(this).setTitle("恢复《" + game.title + "》？")
                                         .setMessage(snapshotName(item) + "\n\n将替换以下目录中的全部进度和设置，包含新增的存档槽。现有非空存档会先自动备份。\n\n"
                                                 + game.folder() + "/savedata")
+                                        .setNeutralButton("导出文件", (d, w) -> {
+                                            transferGame = game.id;
+                                            exportName = item.getName();
+                                            dialog.dismiss();
+                                            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                                                    .addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream")
+                                                    .putExtra(Intent.EXTRA_TITLE, "GalBox-" + exportName.split("-")[0] + ".gbsave"), EXPORT_SAVE);
+                                        })
                                         .setNegativeButton("取消", null)
                                         .setPositiveButton("确认恢复", (d, w) -> {
                                             dialog.dismiss();
@@ -895,8 +1003,9 @@ public class LibraryActivity extends Activity {
                                                     .putExtra("entry", entry));
                                     long previous = getPreferences(0).getLong("attempt", 0);
                                     LaunchReport.report(this, previous).delete();
+                                    new File(getFilesDir(), "clean-" + previous).delete();
                                     getPreferences(0).edit().putLong("attempt", attempt)
-                                            .putString("attemptGame", game.id).apply();
+                                            .putString("attemptGame", game.id).putString("attemptEntry", game.entry).apply();
                                     game.lastPlayed = attempt;
                                     store.save();
                                     if (selected != null) home();

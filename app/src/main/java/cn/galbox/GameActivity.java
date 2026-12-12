@@ -40,6 +40,10 @@ public final class GameActivity extends KR2Activity {
             System.loadLibrary("galbox");
             path = (file.getPath() + '\0').getBytes(StandardCharsets.UTF_8);
             pending = this;
+            final File marker = new File(getFilesDir(), "clean-" + attempt);
+            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                try { marker.createNewFile(); } catch (IOException ignored) {}
+            }));
         } catch (IOException | IllegalArgumentException | SecurityException ex) {
             fail(LaunchReport.FILE);
         } catch (UnsatisfiedLinkError ex) {

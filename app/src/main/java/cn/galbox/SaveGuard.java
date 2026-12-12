@@ -5,6 +5,9 @@ import java.nio.channels.*;
 
 // Shared across the library and the engine process.
 final class SaveGuard implements Closeable {
+    static final class Busy extends IOException {
+        Busy() { super("游戏或存档操作仍在运行，请完全退出游戏或等待操作完成。"); }
+    }
     private final RandomAccessFile file;
     private final FileLock lock;
 
@@ -20,7 +23,7 @@ final class SaveGuard implements Closeable {
             throw e;
         }
         file.close();
-        throw new IOException("游戏或存档操作仍在运行，请完全退出游戏或等待操作完成。");
+        throw new Busy();
     }
 
     public void close() throws IOException { file.close(); }

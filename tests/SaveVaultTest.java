@@ -28,6 +28,32 @@ public class SaveVaultTest {
                 try { new SaveGuard(base.toFile()); throw new AssertionError(); } catch (IOException expected) {}
             }
             try (SaveGuard guard = new SaveGuard(base.toFile())) {}
+            for (int i = 0; i < 5; i++) {
+                Files.writeString(file, "slot" + i);
+                Thread.sleep(5);
+                v.afterExit();
+            }
+            File[] before = v.list();
+            v.afterExit();
+            assert Arrays.equals(before, v.list());
+            assert Arrays.stream(before).filter(t -> t.getName().contains("-C-")).count() == 3;
+            assert Arrays.asList(before).contains(b);
+            File entry = Files.writeString(base.resolve("data.xp3"), "example").toFile();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            new SaveTransfer().exportTo(entry, b, out);
+            SaveVault second = new SaveVault(base.toFile(), base.resolve("vault").toFile(), "second");
+            byte[] bytes = out.toByteArray();
+            new SaveTransfer().importFrom(entry, second, new ByteArrayInputStream(bytes));
+            assert second.list().length == 1 && Files.readString(file).equals("slot4");
+            assert SaveVault.digest(second.list()[0]).equals(SaveVault.digest(b));
+            Files.writeString(entry.toPath(), "another game");
+            try { new SaveTransfer().importFrom(entry, second, new ByteArrayInputStream(bytes)); throw new AssertionError(); }
+            catch (IOException expected) {}
+            Files.writeString(entry.toPath(), "example");
+            bytes[bytes.length - 1] ^= 1;
+            try { new SaveTransfer().importFrom(entry, second, new ByteArrayInputStream(bytes)); throw new AssertionError(); }
+            catch (IOException expected) {}
+            assert second.list().length == 1;
             System.out.println("PASS");
         } finally {
             try (var paths = Files.walk(base)) {
