@@ -825,6 +825,34 @@ public class LibraryActivity extends Activity {
         }
     }
 
+    private void chooseExport(Game game, File item, AlertDialog dialog) {
+        transferGame = game.id;
+        exportName = item == null ? "current" : item.getName();
+        String stamp = item == null ? String.valueOf(System.currentTimeMillis()) : exportName.split("-")[0];
+        dialog.dismiss();
+        startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
+                .addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream")
+                .putExtra(Intent.EXTRA_TITLE, "GalBox-" + stamp + ".gbsave"), EXPORT_SAVE);
+    }
+
+    private void removeBackup(Game game, SaveVault vault, File item, AlertDialog dialog) {
+        new AlertDialog.Builder(this).setTitle("删除这份备份？")
+                .setMessage("《" + game.title + "》\n" + snapshotName(item)
+                        + "\n\n删除后无法撤销。当前游戏进度、其他备份和已导出的文件都会保留。")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("确认删除", (d, w) -> {
+                    dialog.dismiss();
+                    worker.execute(() -> {
+                        try (SaveGuard guard = new SaveGuard(getFilesDir())) {
+                            vault.deleteBackup(item);
+                        } catch (IOException | RuntimeException e) {
+                            runOnUiThread(() -> { if (alive()) notice("删除未完成：" + e.getMessage()); });
+                        }
+                        runOnUiThread(() -> { if (alive()) saves(game, null, false); });
+                    });
+                }).show();
+    }
+
     private void transfer(Game game, Uri uri, String name) {
         AlertDialog busy = new AlertDialog.Builder(this).setMessage(name == null ? "正在校验导入文件…" : "正在导出…")
                 .setCancelable(false).show();
@@ -840,10 +868,11 @@ public class LibraryActivity extends Activity {
                     }
                 } else {
                     File item = new File(vault.root, name);
-                    if (!Arrays.asList(vault.list()).contains(item)) throw new IOException("备份已不存在");
+                    if (!"current".equals(name) && !Arrays.asList(vault.list()).contains(item)) throw new IOException("备份已不存在");
                     try (java.io.OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
                         if (out == null) throw new IOException("无法写入目标位置");
-                        new SaveTransfer().exportTo(entry, item, out);
+                        if ("current".equals(name)) vault.exportCurrent(entry, out);
+                        else new SaveTransfer().exportTo(entry, item, out);
                     }
                 }
                 runOnUiThread(() -> {
@@ -912,38 +941,52 @@ public class LibraryActivity extends Activity {
                     panel.addView(auto);
                     label(panel, "内容未变化时跳过。手动备份和恢复前保护副本不参与轮换。", 13, MUTED, false);
                     space(panel, 10);
-                    button(panel, "导入 .gbsave 备份", false, () -> {
+                    button(panel, "立即备份", true, () -> {
+                        dialog.dismiss();
+                        saves(game, null, true);
+                    }).setEnabled(found);
+                    space(panel, 8);
+                    LinearLayout transfers = box(true);
+                    panel.addView(transfers);
+                    Button load = button(transfers, "导入存档", false, () -> {
                         transferGame = game.id;
                         dialog.dismiss();
                         startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
                                 .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), IMPORT_SAVE);
                     });
+                    load.setLayoutParams(flex());
+                    space(transfers, 8);
+                    Button send = button(transfers, "导出存档", false, () -> chooseExport(game, null, dialog));
+                    send.setLayoutParams(flex());
+                    send.setEnabled(found);
                     space(panel, 8);
-                    button(panel, "立即备份", true, () -> {
-                        dialog.dismiss();
-                        saves(game, null, true);
-                    }).setEnabled(found);
-                    space(panel, 12);
-                    label(panel, items.length == 0 ? "暂无备份" : "选择备份恢复或导出 · " + items.length + " 份", 15, INK, true);
+                    label(panel, "导出当前进度为 .gbsave 文件。导入后需在历史备份中选择恢复。", 13, MUTED, false);
+                    space(panel, 16);
+                    label(panel, "历史备份 · " + items.length + " 份", 15, INK, true);
                     for (File item : items) {
-                        space(panel, 8);
-                        button(panel, snapshotName(item), false, () ->
+                        space(panel, 12);
+                        label(panel, snapshotName(item), 14, INK, false);
+                        space(panel, 6);
+                        LinearLayout actions = box(true);
+                        panel.addView(actions);
+                        Button recover = button(actions, "恢复", false, () ->
                                 new AlertDialog.Builder(this).setTitle("恢复《" + game.title + "》？")
-                                        .setMessage(snapshotName(item) + "\n\n将替换以下目录中的全部进度和设置，包含新增的存档槽。现有非空存档会先自动备份。\n\n"
+                                        .setMessage(snapshotName(item) + "\n\n将替换以下目录中的全部进度和设置，现有非空存档会先自动备份。\n\n"
                                                 + game.folder() + "/savedata")
-                                        .setNeutralButton("导出文件", (d, w) -> {
-                                            transferGame = game.id;
-                                            exportName = item.getName();
-                                            dialog.dismiss();
-                                            startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT)
-                                                    .addCategory(Intent.CATEGORY_OPENABLE).setType("application/octet-stream")
-                                                    .putExtra(Intent.EXTRA_TITLE, "GalBox-" + exportName.split("-")[0] + ".gbsave"), EXPORT_SAVE);
-                                        })
                                         .setNegativeButton("取消", null)
                                         .setPositiveButton("确认恢复", (d, w) -> {
                                             dialog.dismiss();
                                             saves(game, item, false);
                                         }).show());
+                        space(actions, 6);
+                        Button export = button(actions, "导出", false, () -> chooseExport(game, item, dialog));
+                        space(actions, 6);
+                        Button delete = button(actions, "删除", false, () -> removeBackup(game, vault, item, dialog));
+                        for (Button action : new Button[] {recover, export, delete}) {
+                            action.setLayoutParams(flex());
+                            pad(action, 2, 4);
+                            action.setContentDescription(action.getText() + "，" + snapshotName(item));
+                        }
                     }
                     ScrollView scroll = new ScrollView(this);
                     scroll.addView(panel);

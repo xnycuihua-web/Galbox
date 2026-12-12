@@ -73,6 +73,21 @@ final class SaveVault {
         return snapshot(automatic ? "A" : "B");
     }
 
+    void exportCurrent(File entry, OutputStream out) throws IOException {
+        File temp = snapshot("T");
+        try {
+            new SaveTransfer().exportTo(entry, temp, out);
+        } finally {
+            clean(temp);
+        }
+    }
+
+    void deleteBackup(File item) throws IOException {
+        if (!Arrays.asList(list()).contains(item)) throw new IOException("备份已不存在");
+        clean(item);
+        if (item.exists()) throw new IOException("未能完整删除备份");
+    }
+
     void afterExit() throws IOException {
         File[] entries = live.listFiles();
         if (entries == null || entries.length == 0) return;

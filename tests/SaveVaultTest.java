@@ -46,6 +46,16 @@ public class SaveVaultTest {
             new SaveTransfer().importFrom(entry, second, new ByteArrayInputStream(bytes));
             assert second.list().length == 1 && Files.readString(file).equals("slot4");
             assert SaveVault.digest(second.list()[0]).equals(SaveVault.digest(b));
+            File[] original = v.list();
+            ByteArrayOutputStream current = new ByteArrayOutputStream();
+            v.exportCurrent(entry, current);
+            assert Arrays.equals(original, v.list());
+            SaveVault fresh = new SaveVault(base.toFile(), base.resolve("vault").toFile(), "fresh");
+            new SaveTransfer().importFrom(entry, fresh, new ByteArrayInputStream(current.toByteArray()));
+            assert SaveVault.digest(fresh.list()[0]).equals(SaveVault.digest(v.live));
+            try { fresh.deleteBackup(b); throw new AssertionError(); } catch (IOException expected) {}
+            fresh.deleteBackup(fresh.list()[0]);
+            assert fresh.list().length == 0 && b.exists() && Files.readString(file).equals("slot4");
             Files.writeString(entry.toPath(), "another game");
             try { new SaveTransfer().importFrom(entry, second, new ByteArrayInputStream(bytes)); throw new AssertionError(); }
             catch (IOException expected) {}
