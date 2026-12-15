@@ -9,8 +9,8 @@ android {
         applicationId "cn.galbox"
         minSdk 29
         targetSdk 29
-        versionCode 11
-        versionName "0.4.3"
+        versionCode 20
+        versionName "0.4.12"
     }
     buildFeatures {
         buildConfig = true

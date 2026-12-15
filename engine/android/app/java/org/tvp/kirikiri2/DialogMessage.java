@@ -31,7 +31,7 @@ public class DialogMessage {
     }
 
     public AlertDialog.Builder CreateBuilder() {
-        AlertDialog.Builder builder = new AlertDialog.Builder(getContext()).
+        AlertDialog.Builder builder = new AlertDialog.Builder(getContext(), cn.galbox.R.style.GalBoxEngineAlert).
                 setTitle(Title).
                 setMessage(Text).
                 setCancelable(false);

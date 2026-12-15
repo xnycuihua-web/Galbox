@@ -23,7 +23,7 @@ final class EntryRules {
         if (unsupported == null && name.matches(".+\\.(zip|rar|7z)")) unsupported = "压缩包";
         if (name.matches("(cover|folder|title|封面|icon)\\.(jpg|jpeg|png|webp)")) {
             int rank =
-                    java.util.Arrays.asList("cover", "封面", "folder", "title", "icon")
+                    java.util.Arrays.asList("icon", "cover", "封面", "folder", "title")
                             .indexOf(name.substring(0, name.indexOf('.')));
             if (rank < imageRank) {
                 imageRank = rank;

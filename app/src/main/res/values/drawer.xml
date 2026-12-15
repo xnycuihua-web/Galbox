@@ -1,0 +1,24 @@
+<resources>
+    <style name="HoshinoSlide">
+        <item name="android:windowEnterAnimation">@anim/drawer_in</item>
+        <item name="android:windowExitAnimation">@anim/drawer_out</item>
+    </style>
+    <dimen name="galbox_corner">24dp</dimen>
+    <style name="GalBoxAlert" parent="@android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/galbox_dialog</item>
+        <item name="android:colorAccent">#923F60</item>
+    </style>
+    <style name="GalBoxEngineAlert" parent="Theme.AppCompat.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/galbox_dialog</item>
+    </style>
+    <style name="GalBoxDrawer" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">#923F60</item>
+    </style>
+</resources>

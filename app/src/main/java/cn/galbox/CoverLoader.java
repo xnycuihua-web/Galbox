@@ -20,11 +20,15 @@ final class CoverLoader {
         this.resolver = resolver;
     }
 
-    void load(ImageView view, String address, Runnable failed) {
-        view.setTag(address);
+    void loadGame(ImageView view, Game game, Runnable failed) {
+        String address = game.customCover.isEmpty() ? game.cover : game.customCover;
+        String entry = game.entry;
+        String key = address.isEmpty() ? "auto:" + entry : address;
+
+        view.setTag(key);
         view.setImageResource(R.drawable.hoshino);
-        if (address.isEmpty()) return;
-        Bitmap cached = cache.get(address);
+
+        Bitmap cached = cache.get(key);
         if (cached != null) {
             view.setImageBitmap(cached);
             return;
@@ -32,9 +36,16 @@ final class CoverLoader {
         work.execute(
                 () -> {
                     try {
+                        Bitmap image;
+                        if (address.isEmpty()) {
+                            java.io.File file = GameFiles.resolve(Uri.parse(entry));
+                            if (file == null) throw new IOException();
+                            image = GameArtwork.find(file.getParentFile());
+                            if (image == null) throw new IOException();
+                        } else {
                         ImageDecoder.Source source =
                                 ImageDecoder.createSource(resolver, Uri.parse(address));
-                        Bitmap image =
+                        image =
                                 ImageDecoder.decodeBitmap(
                                         source,
                                         (decoder, info, ignored) -> {
@@ -45,16 +56,17 @@ final class CoverLoader {
                                             decoder.setTargetSampleSize(
                                                     Math.max(1, (edge + 319) / 320));
                                         });
-                        cache.put(address, image);
+                        }
+                        cache.put(key, image);
                         view.post(
                                 () -> {
-                                    if (address.equals(view.getTag())) view.setImageBitmap(image);
+                                    if (key.equals(view.getTag())) view.setImageBitmap(image);
                                 });
                     } catch (IOException | RuntimeException e) {
                         if (failed != null)
                             view.post(
                                     () -> {
-                                        if (address.equals(view.getTag())) failed.run();
+                                        if (key.equals(view.getTag())) failed.run();
                                     });
                     }
                 });
